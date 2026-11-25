@@ -1,0 +1,198 @@
+diff --git a/scripts/patch_amber.py b/scripts/patch_amber.py
+index fd7f99b..e882e54 100755
+--- a/scripts/patch_amber.py
++++ b/scripts/patch_amber.py
+@@ -1,6 +1,6 @@
+ #!/usr/bin/env python3
+ # SPDX-License-Identifier: Apache-2.0
+-"""Inject or revert NVIDIA cuPotential integration hooks in an Amber 22 or Amber 24 source tree.
++"""Inject or revert NVIDIA cuPotential integration hooks in an Amber 22, 24 or 26 source tree.
+ 
+ This script locates single-symbol / C-function anchors inside a local licensed
+ Amber source tree (`src/pmemd/src/...`), inserts the minimal cuPotential calls,
+@@ -32,6 +32,21 @@ TARGET_RELPATHS = [
+ 
+ MARKER = "cupo_pmemd_"
+ 
++# Direct-space nonbonded launch inside gpu_pme_ene_/gpu_pme_force_. Amber 26 wraps it in
++# "if (gpu->sim.bDEGAUSSActive) { kCalculateDEGAUSSPME...; } else { kCalculatePME...; }";
++# the cupo "else" must close after that whole block, not inside its else-branch.
++DIRECT_SPACE_RE = (
++    r"("
++    r"^    if \(gpu->sim\.bDEGAUSSActive\) \{{[ \t]*\n"
++    r"      kCalculateDEGAUSSPMENonbond{kind}\(gpu\);[ \t]*\n"
++    r"    \}} else \{{[ \t]*\n"
++    r"      kCalculatePMENonbond{kind}\(gpu\);[ \t]*\n"
++    r"    \}}[ \t]*\n"
++    r"|"
++    r"^    kCalculatePMENonbond{kind}\(gpu\);[ \t]*\n"
++    r")"
++)
++
+ 
+ class PatchError(RuntimeError):
+     """Raised when an expected Amber source anchor cannot be matched uniquely."""
+@@ -57,11 +72,23 @@ def transform_c_function(text: str, func_name: str, fn) -> str:
+     return text[:start] + new_body + text[end:]
+ 
+ 
++# Line-anchored so that a commented-out "//   if ((*net_force > 0) ..." is never matched.
++NET_FORCE_RE = r"^  if \(\(\*net_force > 0\) && \(!useMPI \|\| gpu->bCalculateReciprocalSum\)\)"
++
++
++def c_function_has(text: str, func_name: str, pattern: str) -> bool:
++    found = []
++    transform_c_function(text, func_name, lambda b: (found.append(bool(re.search(pattern, b, flags=re.M))), b)[1])
++    return found[0]
++
++
+ def patch_cmakelists(text: str) -> str:
++    # Amber 22/24 end the list with "kCalculateCoarseGridEnergy.cu )"; Amber 26 appends
++    # more sources (kCalculateSA.cu, GDel*.cu, Pba.cu, ...) on further lines.
+     text = sub_exact(
+         text,
+-        r"(kCalculateCoarseGridEnergy\.cu )\)",
+-        r"\1cupo_nonbond.cu cupo_integrator.cu )",
++        r"(set\(PMEMD_CUDA_CUDA_SOURCES\b[^)]*?)\s*\)",
++        r"\1 cupo_nonbond.cu cupo_integrator.cu )",
+         "CMakeLists:PMEMD_CUDA_CUDA_SOURCES",
+     )
+     inc_block = (
+@@ -243,11 +270,12 @@ def patch_gpu_cpp(text: str) -> str:
+         )
+         b = sub_exact(
+             b,
+-            r"(    kCalculatePMENonbondEnergy\(gpu\);[ \t]*\n)",
++            DIRECT_SPACE_RE.format(kind="Energy"),
+             r"\1#ifndef MPI\n"
+             r"    }\n"
+             r"#endif\n",
+             "gpu.cpp:gpu_pme_ene_:finish_end",
++            flags=re.M,
+         )
+         b = sub_exact(
+             b,
+@@ -309,11 +337,12 @@ def patch_gpu_cpp(text: str) -> str:
+         )
+         b = sub_exact(
+             b,
+-            r"(    kCalculatePMENonbondForces\(gpu\);[ \t]*\n)",
++            DIRECT_SPACE_RE.format(kind="Forces"),
+             r"\1#ifndef MPI\n"
+             r"    }\n"
+             r"#endif\n",
+             "gpu.cpp:gpu_pme_force_:finish_end",
++            flags=re.M,
+         )
+         return b
+ 
+@@ -477,10 +506,11 @@ def patch_gti_f95_cpp(text: str) -> str:
+                 )
+             b = sub_exact(
+                 b,
+-                r"  if \(\(\*net_force > 0\) && \(!useMPI \|\| gpu->bCalculateReciprocalSum\)\)",
++                NET_FORCE_RE,
+                 "  if ((*net_force > 0) && (!useMPI || gpu->bCalculateReciprocalSum) &&\n"
+                 "      !(cupo_pmemd_is_active() && (gpu->ntt == 3 || gpu->ischeme == 1)))",
+                 f"gti_f95.cpp:{label}:net_force",
++                flags=re.M,
+             )
+             return b
+ 
+@@ -489,9 +519,23 @@ def patch_gti_f95_cpp(text: str) -> str:
+     for fn_name in (
+         "gti_finalize_force_virial_",
+         "gti_finalize_force_virial_gamd_",
+-        "gti_finalize_force_gamd_",
+     ):
+         text = transform_c_function(text, fn_name, _net_force_guard(fn_name))
++    optional = (
++        "gti_finalize_force_gamd_",          # Amber 22/24
++        "gti_finalize_force_virial_gamd1_",  # Amber 26
++        "gti_finalize_force_virial_gamd2_",  # Amber 26
++    )
++    found = 0
++    for fn_name in optional:
++        if re.search(rf'^extern\s+"C"\s+void\s+{fn_name}\b', text, flags=re.M):
++            found += 1
++            # Amber 26's gti_finalize_force_virial_gamd1_ has the net-force removal commented
++            # out (moved to _gamd2_); only guard variants with a live (line-anchored) call.
++            if c_function_has(text, fn_name, NET_FORCE_RE):
++                text = transform_c_function(text, fn_name, _net_force_guard(fn_name))
++    if found == 0:
++        raise PatchError("no GaMD finalize-force variant found (expected Amber 22/24/26 layout)")
+ 
+     return text
+ 
+@@ -519,7 +563,8 @@ def patch_runmd_f90(text: str) -> str:
+         "          isgld .eq. 0 .and. plumed .eq. 0 .and. mcwat .eq. 0 .and. &\n"
+         "          ibelly .eq. 0 .and. (.not. belly) .and. ntr .eq. 0 .and. &\n"
+         "          infe .eq. 0 .and. iphmd .eq. 0 .and. ntave .le. 0 .and. &\n"
+-        "          timlim .le. 0 .and. &\n"
++        "          timlim .le. 0 .and. iextpot .eq. 0 .and. &\n"
++        "{NTWLV}"
+         "          (ntp .eq. 0 .or. (ntp .gt. 0 .and. barostat .eq. 2))) then\n"
+         "        if (cupo_pmemd_is_active_f90() .ne. 0) then\n"
+         "          cupo_max_batch = min(nstlim - 1 - nstep, total_nstlim - 1 - total_nstep)\n"
+@@ -593,6 +638,8 @@ def patch_runmd_f90(text: str) -> str:
+         "      end if\n"
+         "#endif\n\n"
+     )
++    batch_block = batch_block.replace(
++        "{NTWLV}", "          ntwlv .eq. 0 .and. &\n" if re.search(r"\bntwlv\b", text) else "")
+     if re.search(r"      call zero_decomp_energies\n#endif\n\n", text):
+         text = sub_exact(
+             text,
+@@ -758,10 +805,10 @@ def do_revert(amber_src: pathlib.Path) -> int:
+ 
+ 
+ def main() -> int:
+-    parser = argparse.ArgumentParser(description="Apply or revert cuPotential hooks on Amber 22 / Amber 24 pmemd.")
++    parser = argparse.ArgumentParser(description="Apply or revert cuPotential hooks on Amber 22 / 24 / 26 pmemd.")
+     parser.add_argument(
+         "--amber-src",
+-        help="Path to Amber 22 or Amber 24 source tree root (default: $AMBER_SRC or $AMBERHOME)",
++        help="Path to Amber 22, 24 or 26 source tree root (default: $AMBER_SRC or $AMBERHOME)",
+     )
+     group = parser.add_mutually_exclusive_group(required=True)
+     group.add_argument("--status", action="store_true", help="Show current patch status")
+diff --git a/src/cupo_nonbond.cu b/src/cupo_nonbond.cu
+index f9d3aa0..1c4c3da 100644
+--- a/src/cupo_nonbond.cu
++++ b/src/cupo_nonbond.cu
+@@ -245,6 +245,16 @@ static int getNumberpLJ1264Atoms(const T*, long) {
+   return 0;
+ }
+ 
++// Amber 26: DEGAUSS force field (Gaussian electrostatics + double-exponential vdW).
++template <typename T>
++static auto getDegaussActive(const T* obj, int) -> decltype(obj->bDEGAUSSActive, bool()) {
++  return static_cast<bool>(obj->bDEGAUSSActive);
++}
++template <typename T>
++static bool getDegaussActive(const T*, long) {
++  return false;
++}
++
+ template <typename T>
+ static auto getNumberLJ1264pLJ1264Atoms(const T* obj, int)
+     -> decltype(obj->numberLJ1264pLJ1264Atoms, int()) {
+@@ -1142,8 +1152,16 @@ static bool checkSupportedSimulation(gpuContext gpu, std::string* reason) {
+     *reason = "aMD / GaMD / scaledMD active";
+     return false;
+   }
+-  if (gpu->sim.ntp > 0 && gpu->sim.barostat == 1) {
+-    *reason = "Berendsen barostat (barostat=1) requires atomic/molecular virials";
++  // Only the Monte Carlo barostat (barostat=2) is virial-free. Amber 26 adds
++  // barostat=3 (MTTK) and baro_stochastic=1 (stochastic cell rescaling on
++  // barostat=1); all of these need the nonbonded virial, which cuPotential
++  // does not produce.
++  if (gpu->sim.ntp > 0 && gpu->sim.barostat != 2) {
++    *reason = "virial-based barostat (barostat!=2: Berendsen/SCR/MTTK) requires atomic/molecular virials";
++    return false;
++  }
++  if (getDegaussActive(&gpu->sim, 0)) {
++    *reason = "DEGAUSS force field active";
+     return false;
+   }
+   if (gpu->sim.qqxcs > 0) {
